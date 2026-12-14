@@ -1,0 +1,21 @@
+package com.retailflow;
+import java.math.*;
+import java.util.*;
+import org.springframework.http.*;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+import com.retailflow.Security.Auth;
+@RestController @RequestMapping("/api/sales")
+public class SalesReadController {
+ private final SaleRepo sales; private final ProductRepo products; private final CustomerRepo customers; private final TenantRepo tenants; private final TenantSettingRepo settings;
+ public SalesReadController(SaleRepo s,ProductRepo p,CustomerRepo c,TenantRepo t,TenantSettingRepo st){sales=s;products=p;customers=c;tenants=t;settings=st;}
+ private Sale find(Auth a,Long id){return sales.findByIdAndTenantId(id,a.tenantId()).orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"Sale not found"));}
+ @GetMapping("/summary") public Map<String,Object> summary(@AuthenticationPrincipal Auth a){List<Sale> all=sales.findByTenantIdOrderByCreatedAtDesc(a.tenantId());List<Sale> paid=all.stream().filter(s->"PAID".equals(s.status)).toList();BigDecimal total=paid.stream().map(s->s.total==null?BigDecimal.ZERO:s.total).reduce(BigDecimal.ZERO,BigDecimal::add);return Map.of("totalSales",total,"totalOrders",paid.size(),"pendingOrders",all.stream().filter(s->"PENDING".equals(s.status)).count());}
+ @GetMapping("/{id}/invoice") public Map<String,Object> invoice(@AuthenticationPrincipal Auth a,@PathVariable Long id){return invoiceData(a,find(a,id));}
+ @GetMapping("/invoice/{invoiceNumber}") public Map<String,Object> invoiceByNumber(@AuthenticationPrincipal Auth a,@PathVariable String invoiceNumber){String raw=invoiceNumber.replaceFirst("(?i)^INV-","");try{return invoiceData(a,find(a,Long.valueOf(raw)));}catch(NumberFormatException e){throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Invoice not found");}}
+ private Map<String,Object> invoiceData(Auth a,Sale s){Map<String,Object> business=new HashMap<>();business.put("name",tenants.findById(a.tenantId()).map(t->t.name).orElse("RetailFlow Store"));business.put("address","");business.put("phone","");business.put("gstin","");settings.findByTenantIdAndSettingKey(a.tenantId(),"business").ifPresent(x->{try{Map<?,?> b=new com.fasterxml.jackson.databind.ObjectMapper().readValue(x.jsonValue,Map.class);business.putAll((Map<String,Object>)b);Object configuredName=business.get("businessName");if(configuredName!=null)business.put("name",configuredName);}catch(Exception ignored){}});Map<String,Object> customer=new HashMap<>();if(s.customerId!=null){customers.findByIdAndTenantId(s.customerId,a.tenantId()).ifPresent(c->{customer.put("name",c.name);customer.put("phone",c.phone);customer.put("email",c.email==null?"":c.email);customer.put("address",c.address==null?"":c.address);customer.put("gstin","");});}if(customer.isEmpty()){customer.put("name",s.customerName==null?"Walk-in Customer":s.customerName);customer.put("phone","");customer.put("email","");customer.put("address","");customer.put("gstin","");}List<Map<String,Object>> items=s.items.stream().map(i->{Map<String,Object> m=new HashMap<>();m.put("name",i.name);m.put("quantity",i.quantity);m.put("price",i.price);m.put("gstRate",i.gstRate);m.put("productId",i.productId);m.put("id",i.productId);m.put("sku",i.sku==null?"":i.sku);return m;}).toList();Map<String,Object> result=new LinkedHashMap<>();result.put("id",s.id);result.put("invoiceNumber","INV-"+s.id);result.put("date",s.createdAt);result.put("paymentStatus",s.status);result.put("paymentMethod",s.paymentMethod);result.put("subtotal",s.subtotal);result.put("gst",s.gst);result.put("total",s.total);result.put("business",business);result.put("customer",customer);result.put("items",items);return result;}
+
+ @PostMapping("/{id}/refunds") @Transactional public Sale refund(@AuthenticationPrincipal Auth a,@PathVariable Long id,@RequestBody Map<String,Object> body){Sale s=find(a,id);if(!"PAID".equals(s.status))throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Only paid sales can be refunded");s.status="REFUNDED";s.items.forEach(i->products.restore(i.productId,a.tenantId(),i.quantity));return sales.save(s);}
+}
